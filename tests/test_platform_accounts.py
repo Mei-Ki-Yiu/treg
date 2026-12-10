@@ -5,6 +5,7 @@ account's credential is masked."""
 from __future__ import annotations
 
 import json
+import logging
 
 import httpx
 import pytest
@@ -549,22 +550,35 @@ async def test_calls_go_out_on_the_key_that_serves_their_endpoint(clients: Async
     assert set(seen) == {B_AUTH}
 
 
-@pytest.mark.parametrize("listed, refused", [
+@pytest.mark.parametrize("listed, unknown", [
     ([EP, OTHER_EP], None),
     ([EP, "tikhub.no.such.endpoint"], "tikhub.no.such.endpoint"),
     (["hunter.people.email.find"], "hunter.people.email.find"),
 ])
-def test_an_account_listing_an_endpoint_its_provider_lacks_refuses_to_start(platform_on, monkeypatch,
-                                                                            listed, refused):
+def test_an_account_listing_an_endpoint_its_provider_lacks_warns_and_starts(platform_on, monkeypatch, caplog,
+                                                                            listed, unknown):
     monkeypatch.setenv("TREG_PLATFORM_ACCOUNTS", json.dumps(
         {"tikhub": {"b": {"platform_key_tikhub": TIKHUB_B, "endpoints": listed}}}))
     get_settings.cache_clear()
     try:
-        if refused is None:
+        with caplog.at_level(logging.WARNING, logger="treg.call"):
             keyslots.check_accounts()
+        warned = [r.getMessage() for r in caplog.records if "TREG_PLATFORM_ACCOUNTS" in r.getMessage()]
+        if unknown is None:
+            assert warned == []
         else:
-            with pytest.raises(RuntimeError, match=refused):
-                keyslots.check_accounts()
+            assert len(warned) == 1 and unknown in warned[0]
+    finally:
+        get_settings.cache_clear()
+
+
+def test_an_account_whose_endpoints_are_all_unknown_serves_nothing(platform_on, monkeypatch):
+    monkeypatch.setenv("TREG_PLATFORM_ACCOUNTS", json.dumps(
+        {"tikhub": {"b": {"platform_key_tikhub": TIKHUB_B, "endpoints": ["tikhub.no.such.endpoint"]}}}))
+    get_settings.cache_clear()
+    try:
+        keyslots.check_accounts()
+        assert [s.slot for s in keyslots.serving("tikhub", EP)] == [PRIMARY_SLOT]
     finally:
         get_settings.cache_clear()
 

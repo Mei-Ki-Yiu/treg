@@ -688,8 +688,10 @@ name the label, never a credential, so reordering accounts or regenerating a key
    only by the accounts listing them, and every other endpoint only by the accounts without a list,
    the primary always among them. Such an endpoint never borrows another account's key, which the
    provider would refuse or bill as another product: with its accounts out it is refused, and its
-   probe goes to its own first account (`probe_slot`). `check_accounts` refuses to start on a listed
-   id that is not one of the provider's catalog endpoints.
+   probe goes to its own first account (`probe_slot`). `check_accounts` warns on a listed id that is
+   not one of the provider's catalog endpoints and starts anyway: the catalog is public and the
+   accounts are private, so dropping an endpoint must not block a deploy. The account keeps its
+   list, so the unknown id serves nothing.
    Rule 1 runs during resolution (`pinned`); rule 2 runs right before relay (`assign`) and takes
    the bucket's token with no await between, so a burst that resolved together still spreads.
    `Idempotency-Key` does not pin an account: few providers read the header, and a pin would hold

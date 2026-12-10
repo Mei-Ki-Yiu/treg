@@ -22,6 +22,7 @@ Capacity is per account: each further account has its own locks and sweep readin
 from __future__ import annotations
 
 import itertools
+import logging
 import random
 
 from ... import oauth_providers
@@ -31,6 +32,8 @@ from ...domain.capacity.marks import spends_balance
 from ...domain.capacity.view import view as capacity_view
 from ...infra.upstream.limiter import limiter
 from .types import ResolutionFailed
+
+log = logging.getLogger("treg.call")
 
 # Per provider, so one provider's calls never skew another's. Each process starts at a random
 # point, so at low traffic across several workers the calls do not all land on the primary.
@@ -60,16 +63,18 @@ def check_accounts() -> None:
 
 
 def _check_endpoints(service: str, slot) -> None:
-    """An account's endpoints must be this provider's catalog endpoints: a typo would leave the
-    endpoint it meant on the accounts without a list, the very keys that cannot serve it."""
+    """Warn on an account's endpoints that are not this provider's catalog endpoints, without
+    refusing to start: the catalog is public and the accounts are private, so a catalog change
+    that drops a listed endpoint must not block a deploy. The account keeps its list, so an
+    unknown id serves nothing; a typo leaves the endpoint it meant on the accounts without a list."""
     from ...domain.catalog import store as catalog_store
 
     by_id = catalog_store.load().by_id
     unknown = sorted(e for e in slot.endpoints
                      if (by_id.get(e) or {}).get("provider", "").lower() != service)
     if unknown:
-        raise RuntimeError(f"TREG_PLATFORM_ACCOUNTS {service}/{slot.slot} lists endpoints that are not "
-                           f"{service} catalog endpoints: {', '.join(unknown)}")
+        log.warning("TREG_PLATFORM_ACCOUNTS %s/%s lists endpoints that are not %s catalog endpoints, "
+                    "ignored: %s", service, slot.slot, service, ", ".join(unknown))
 
 
 def serving(service: str, endpoint_id: str | None) -> tuple:
