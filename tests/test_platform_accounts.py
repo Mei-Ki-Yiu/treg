@@ -459,3 +459,134 @@ def test_every_process_does_not_start_its_rotation_on_the_primary(two_tikhub_acc
         keyslots._rotation.clear()  # a fresh process
         firsts.add(_assigned())
     assert firsts == {PRIMARY_SLOT, "b"}
+
+
+# ---- accounts that serve only the endpoints they list (one key per product) --------------------
+
+OTHER_EP = "tikhub.tiktok.user.profile"
+PRODUCT_ACCOUNTS = {"tikhub": {
+    "b": {"platform_key_tikhub": TIKHUB_B, "endpoints": [EP]},
+    "c": {"platform_key_tikhub": "PLATFORM-TIKHUB-KEY-C"},
+}}
+
+
+@pytest.fixture
+def product_accounts(platform_on, monkeypatch):
+    monkeypatch.setenv("TREG_PLATFORM_ACCOUNTS", json.dumps(PRODUCT_ACCOUNTS))
+    get_settings.cache_clear()
+    yield
+    get_settings.cache_clear()
+
+
+def test_an_endpoints_list_is_kept_apart_from_the_accounts_settings():
+    s = _settings(platform_key_tikhub="P", platform_accounts=json.dumps(PRODUCT_ACCOUNTS))
+    b, c = s.platform_extra_accounts()["tikhub"]
+    assert (b.slot, b.endpoints, dict(b.values)) == ("b", frozenset({EP}), {"platform_key_tikhub": TIKHUB_B})
+    assert c.endpoints is None, "no list: the account serves what no account lists"
+    assert s.platform_slots("tikhub")[0].endpoints is None, "the primary never has a list"
+    assert s.platform_credential("endpoints", "tikhub/b") == "", "a list is not a credential"
+
+
+@pytest.mark.parametrize("endpoints", [[], "x", [EP, EP], [" " + EP], [""], [3]])
+def test_a_malformed_endpoints_list_refuses_to_start(endpoints):
+    with pytest.raises(ValueError):
+        _settings(platform_accounts=json.dumps(
+            {"tikhub": {"b": {"platform_key_tikhub": "x", "endpoints": endpoints}}}))
+
+
+def test_an_endpoint_is_served_by_the_accounts_that_list_it_and_no_other(product_accounts):
+    assert [s.slot for s in keyslots.serving("tikhub", EP)] == ["b"]
+    assert [s.slot for s in keyslots.serving("tikhub", OTHER_EP)] == [PRIMARY_SLOT, "c"], \
+        "an account with a list never serves an endpoint it does not list"
+    assert keyslots.pinned("tikhub", endpoint_id=EP) == "b", "one account serves it: the call uses it"
+    assert keyslots.pinned("tikhub", endpoint_id=OTHER_EP) is None
+    assert keyslots.probe_slot("tikhub", EP) == "b", "a probe never goes to an account that cannot serve"
+    assert keyslots.probe_slot("tikhub", OTHER_EP) == PRIMARY_SLOT
+
+
+def test_without_lists_every_account_serves_every_endpoint(two_tikhub_accounts):
+    for endpoint in (EP, OTHER_EP):
+        assert [s.slot for s in keyslots.serving("tikhub", endpoint)] == [PRIMARY_SLOT, "b"]
+        assert keyslots.pinned("tikhub", endpoint_id=endpoint) is None
+
+
+def test_the_picker_never_hands_an_endpoint_to_an_account_that_does_not_serve_it(product_accounts):
+    def assigned(endpoint: str) -> str:
+        from treg.application.call.resolve import MarketplaceCall
+        mk = MarketplaceCall(tool=Tool(org_id=1, name=endpoint, owner="t", base_url="", host="", bindings=[]),
+                             upstream="", consumed=set(), endpoint_id=endpoint, provider="tikhub", tier="platform")
+        keyslots.assign(mk)
+        return mk.key_slot
+
+    assert {assigned(OTHER_EP) for _ in range(8)} == {PRIMARY_SLOT, "c"}
+    assert {assigned(EP) for _ in range(4)} == {"b"}
+
+
+async def test_a_listed_account_alone_out_of_capacity_refuses_rather_than_using_another_key(
+        product_accounts):
+    from treg.domain.capacity import marks
+    from treg.domain.capacity.view import view as capacity_view
+    for _ in range(2):
+        await marks.strike("tikhub", endpoint_id=EP, kind="balance", resets_at=None, slot="b", immediate=True)
+    await capacity_view.load(force=True)
+    assert keyslots.all_exhausted("tikhub", EP), "the primary and c do not count for an endpoint b lists"
+    assert not keyslots.all_exhausted("tikhub", OTHER_EP)
+
+
+async def test_calls_go_out_on_the_key_that_serves_their_endpoint(clients: AsyncClient, product_accounts,
+                                                                  monkeypatch):
+    seen: list[str] = []
+
+    def upstream(request):
+        seen.append(request.headers["authorization"])
+        return _dropleads_response(200, {"comments": []})
+
+    async with AsyncClient(transport=httpx.MockTransport(upstream)) as vendor:
+        monkeypatch.setattr(A.app.state, "http", vendor)
+        for i in range(3):
+            r = await clients.get(f"/call/{EP}?aweme_id={i}")
+            assert r.status_code == 200, r.text
+    assert set(seen) == {B_AUTH}
+
+
+@pytest.mark.parametrize("listed, refused", [
+    ([EP, OTHER_EP], None),
+    ([EP, "tikhub.no.such.endpoint"], "tikhub.no.such.endpoint"),
+    (["hunter.people.email.find"], "hunter.people.email.find"),
+])
+def test_an_account_listing_an_endpoint_its_provider_lacks_refuses_to_start(platform_on, monkeypatch,
+                                                                            listed, refused):
+    monkeypatch.setenv("TREG_PLATFORM_ACCOUNTS", json.dumps(
+        {"tikhub": {"b": {"platform_key_tikhub": TIKHUB_B, "endpoints": listed}}}))
+    get_settings.cache_clear()
+    try:
+        if refused is None:
+            keyslots.check_accounts()
+        else:
+            with pytest.raises(RuntimeError, match=refused):
+                keyslots.check_accounts()
+    finally:
+        get_settings.cache_clear()
+
+
+async def test_a_probe_for_a_listed_endpoint_asks_its_own_account(clients: AsyncClient, product_accounts,
+                                                                    monkeypatch):
+    """Every account serving the endpoint is out: the probe that notices a top-up goes to that
+    account, never to the primary, which would answer 403 and leave the lock in place."""
+    from treg.domain.capacity import marks
+    from treg.domain.capacity.view import view as capacity_view
+    for _ in range(2):
+        await marks.strike("tikhub", endpoint_id=EP, kind="balance", resets_at=None, slot="b", immediate=True)
+    await capacity_view.load(force=True)
+    monkeypatch.setattr(marks, "probe_due", lambda key: True)
+    seen: list[str] = []
+
+    def upstream(request):
+        seen.append(request.headers["authorization"])
+        return _dropleads_response(200, {"comments": []})
+
+    async with AsyncClient(transport=httpx.MockTransport(upstream)) as vendor:
+        monkeypatch.setattr(A.app.state, "http", vendor)
+        for i in range(2):
+            await clients.get(f"/call/{EP}?aweme_id={i}")
+    assert seen and set(seen) == {B_AUTH}

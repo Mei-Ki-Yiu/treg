@@ -47,15 +47,22 @@ class PlatformSlot:
     slot: str
     # setting name -> value; empty for the primary, whose are the fields. Credentials: never in repr.
     values: Mapping[str, str] = field(repr=False)
+    # The catalog endpoint ids this account alone may serve, for a provider that issues one key per
+    # product; None serves every endpoint no account claims. The primary is always None.
+    endpoints: frozenset[str] | None = None
 
     def value(self, setting: str) -> str:
         return self.values.get(setting, "")
 
 
+ENDPOINTS_SETTING = "endpoints"
+
+
 @lru_cache
 def _parse_platform_pools(raw: str) -> dict[str, dict[str, dict[str, str]]]:
     """`TREG_PLATFORM_ACCOUNTS` parsed: {provider: {label: account settings}}. Every account names
-    its provider's `platform_key_<provider>` and only non-empty `platform_*` settings."""
+    its provider's `platform_key_<provider>` and only non-empty `platform_*` settings, plus an
+    optional `endpoints` list (`_parse_platform_endpoints`), which is not a setting."""
     if not raw.strip():
         return {}
     try:
@@ -73,19 +80,43 @@ def _parse_platform_pools(raw: str) -> dict[str, dict[str, dict[str, str]]]:
                 isinstance(label, str) and _SLOT_LABEL.fullmatch(label) and label != PRIMARY_SLOT
                 and isinstance(a, dict) and a.get(primary)
                 and all(isinstance(k, str) and k.startswith("platform_")
-                        and isinstance(v, str) and v.strip() for k, v in a.items())
+                        and isinstance(v, str) and v.strip()
+                        for k, v in a.items() if k != ENDPOINTS_SETTING)
+                and (ENDPOINTS_SETTING not in a or _endpoint_list(a[ENDPOINTS_SETTING]) is not None)
                 for label, a in accounts.items()):
             raise ValueError(
                 f"platform_accounts[{provider!r}] must map account labels (lowercase, not "
                 f"{PRIMARY_SLOT!r}) to objects that each name {primary} and only non-empty "
-                "platform_* settings")
-        pools[provider.lower()] = {label: {k: v.strip() for k, v in a.items()}
+                "platform_* settings, plus an optional non-empty endpoints list of endpoint ids")
+        pools[provider.lower()] = {label: {k: v.strip() for k, v in a.items() if k != ENDPOINTS_SETTING}
                                    for label, a in accounts.items()}
         for label, account in pools[provider.lower()].items():
             for name, value in account.items():
                 if name == PARTNER_SETTING:
                     _partner_name(value, f"platform_accounts[{provider!r}][{label!r}].{name}")
     return pools
+
+
+def _endpoint_list(value: object) -> frozenset[str] | None:
+    """An account's `endpoints`: a non-empty list of distinct endpoint ids, or None when malformed."""
+    if (not isinstance(value, list) or not value or len(set(value)) != len(value)
+            or not all(isinstance(e, str) and e.strip() and e == e.strip() for e in value)):
+        return None
+    return frozenset(value)
+
+
+@lru_cache
+def _parse_platform_endpoints(raw: str) -> dict[str, dict[str, frozenset[str]]]:
+    """{provider: {label: endpoint ids}} for the accounts in `TREG_PLATFORM_ACCOUNTS` that list the
+    endpoints they serve; an account without a list is absent. Shape is checked by
+    `_parse_platform_pools`, which runs first on every value Settings accepts."""
+    pools = _parse_platform_pools(raw)
+    if not pools:
+        return {}
+    parsed = {provider.lower(): accounts for provider, accounts in json.loads(raw).items()}
+    return {provider: {label: frozenset(a[ENDPOINTS_SETTING])
+                       for label, a in parsed[provider].items() if ENDPOINTS_SETTING in a}
+            for provider in pools}
 
 
 def platform_setting_name(provider: str) -> str:
@@ -762,6 +793,10 @@ class Settings(BaseSettings):
     # {"tomba": {"b": {"platform_key_tomba": "...", "platform_key_tomba_secret": "..."}}}.
     # `platform_key_<provider>` above stays the `primary` account and the only one every reader
     # outside the call path uses; the call path spreads platform calls across all of them.
+    # A provider that issues one key per product lists what each key serves:
+    # {"vendor": {"mobile": {"platform_key_vendor": "...", "endpoints": ["vendor.people.phone.find"]}}}.
+    # An endpoint an account lists is served only by the accounts that list it; every other endpoint
+    # only by the accounts without a list, the primary always among them (`keyslots.serving`).
     platform_accounts: str = ""
     # Whether DISCOVERY steers to routed rows: `treg.<capability>` first in search, and a routed
     # parent pulled in whenever one of its children matched. `off` leaves every routed endpoint
@@ -1721,7 +1756,9 @@ class Settings(BaseSettings):
 
     def platform_extra_accounts(self) -> dict[str, tuple[PlatformSlot, ...]]:
         """`TREG_PLATFORM_ACCOUNTS` by provider, whether or not the primary key is set."""
-        return {provider: tuple(PlatformSlot(label, values) for label, values in sorted(accounts.items()))
+        served = _parse_platform_endpoints(self.platform_accounts)
+        return {provider: tuple(PlatformSlot(label, values, served.get(provider, {}).get(label))
+                                for label, values in sorted(accounts.items()))
                 for provider, accounts in _parse_platform_pools(self.platform_accounts).items()}
 
     def platform_credential(self, setting: str, account: str | None) -> str:

@@ -683,6 +683,13 @@ name the label, never a credential, so reordering accounts or regenerating a key
    409 `platform_account_split`.
 2. Otherwise an account not out of capacity whose smoothing bucket would wait least, ties rotating;
    an account the sweep read below its drain mark (`low`) is passed over while another is not.
+   Only accounts serving the endpoint count (`serving`). A provider that issues one key per
+   product gives an account an `endpoints` list of catalog endpoint ids: those endpoints are served
+   only by the accounts listing them, and every other endpoint only by the accounts without a list,
+   the primary always among them. Such an endpoint never borrows another account's key, which the
+   provider would refuse or bill as another product: with its accounts out it is refused, and its
+   probe goes to its own first account (`probe_slot`). `check_accounts` refuses to start on a listed
+   id that is not one of the provider's catalog endpoints.
    Rule 1 runs during resolution (`pinned`); rule 2 runs right before relay (`assign`) and takes
    the bucket's token with no await between, so a burst that resolved together still spreads.
    `Idempotency-Key` does not pin an account: few providers read the header, and a pin would hold
